@@ -10,6 +10,7 @@ import {
   useNavigate,
   useParams,
   useSearchParams,
+  useOutletContext,
 } from "react-router-dom";
 import { api, useData, currency } from "./api";
 import Home from "./pages/public/Home";
@@ -103,6 +104,9 @@ function Public({ children }) {
     </>
   );
 }
+function BookingFrame({ internal, children }) {
+  return internal ? <div className="pb-5">{children}</div> : <Public>{children}</Public>;
+}
 
 function Login() {
   const [form, change] = useForm({ email: "", password: "" }),
@@ -114,7 +118,7 @@ function Login() {
     setBusy(true);
     try {
       const user = await api("/auth/login", "POST", form);
-      navigate(user.role === "staff" ? "/staff" : "/admin");
+      navigate(`/${user.role}`);
     } catch (e) {
       setError(e.message);
     } finally {
@@ -339,7 +343,9 @@ function RoomDetails() {
     </Public>
   );
 }
-function Booking() {
+function Booking({ internal = false }) {
+  const workspace = useOutletContext() || {},
+    workspaceBase = workspace.base || "";
   const { id } = useParams(),
     [params] = useSearchParams(),
     rooms = useData("/rooms"),
@@ -370,7 +376,9 @@ function Booking() {
     setBusy(true);
     setError("");
     try {
-      setResult(await api("/bookings", "POST", form));
+      setResult(
+        await api(internal ? "/bookings" : "/public/bookings", "POST", form),
+      );
     } catch (e) {
       setError(e.message);
     } finally {
@@ -424,14 +432,18 @@ function Booking() {
     }
   }
   return (
-    <Public>
-      <h1>Book your stay</h1>
+    <BookingFrame internal={internal}>
+      <h1>{internal ? "Create reservation" : "Book your stay"}</h1>
       <Loading resource={rooms} />
       <Message error={error} />
       {result ? (
         <div className="hp-card">
           <span className="badge text-bg-success">Confirmed</span>
-          <h2 className="mt-3">We look forward to welcoming you.</h2>
+          <h2 className="mt-3">
+            {internal
+              ? "Reservation created successfully."
+              : "We look forward to welcoming you."}
+          </h2>
           <p>
             Booking reference: <strong>{result.bookingNumber}</strong>
           </p>
@@ -440,7 +452,11 @@ function Booking() {
             {result.checkOutDate.slice(0, 10)}
           </p>
           <h3>Total: {currency(result.totalAmount)}</h3>
-          {onlinePayment ? (
+          {internal ? (
+            <Link to={`${workspaceBase}/bookings`} className="btn btn-dark">
+              Return to reservations
+            </Link>
+          ) : onlinePayment ? (
             <p className="text-success">
               Online payment verified. Please bring your ID at check-in.
             </p>
@@ -450,7 +466,7 @@ function Booking() {
               check-in. Save this reference and bring your ID.
             </p>
           )}
-          {!onlinePayment && (
+          {!internal && !onlinePayment && (
             <button
               type="button"
               className="btn btn-dark me-2"
@@ -462,9 +478,11 @@ function Booking() {
                 : `Pay ${currency(result.totalAmount)} online`}
             </button>
           )}
-          <Link to="/" className="btn btn-dark">
-            Back to home
-          </Link>
+          {!internal && (
+            <Link to="/" className="btn btn-dark">
+              Back to home
+            </Link>
+          )}
         </div>
       ) : (
         <form className="hp-card" onSubmit={submit}>
@@ -545,19 +563,43 @@ function Booking() {
             </p>
           )}
           <p className="small text-secondary">
-            Availability and total are checked again when you confirm. You can
-            choose secure Razorpay payment after the reservation is created.
+            Availability and total are checked again when you confirm.
+            {!internal &&
+              " You can choose secure Razorpay payment after the reservation is created."}
           </p>
           <button className="btn btn-dark" disabled={busy || !rooms.data}>
             {busy ? "Confirming…" : "Confirm reservation"}
           </button>
         </form>
       )}
-    </Public>
+    </BookingFrame>
   );
 }
 
-function Workspace({ admin }) {
+const roleModules = {
+  admin: [
+    "dashboard",
+    "reservations",
+    "rooms",
+    "guests",
+    "housekeeping",
+    "team",
+    "reports",
+    "settings",
+  ],
+  manager: [
+    "dashboard",
+    "reservations",
+    "rooms",
+    "guests",
+    "housekeeping",
+    "team",
+    "reports",
+  ],
+  staff: ["dashboard", "reservations", "housekeeping"],
+};
+
+function Workspace({ role }) {
   const resource = useData("/auth/me"),
     navigate = useNavigate(),
     [error, setError] = useState("");
@@ -565,21 +607,36 @@ function Workspace({ admin }) {
     return <main className="container py-5">Checking session…</main>;
   if (!resource.data) return <Navigate to="/login" replace />;
   const user = resource.data,
-    base = admin ? "/admin" : "/staff";
-  if (admin && user.role === "staff") return <Navigate to="/staff" replace />;
+    base = `/${user.role}`;
+  if (user.role !== role) return <Navigate to={base} replace />;
   const links = [
-    ["", "Overview"],
-    ["bookings", "Reservations"],
-    ["rooms", "Rooms"],
-    ["guests", "Guests"],
-    ["housekeeping", "Housekeeping"],
-    ...(admin
+    ["dashboard", "", "Overview"],
+    ["reservations", "bookings", "Reservations"],
+    ...(roleModules[user.role].includes("rooms")
+      ? [["rooms", "rooms", "Rooms"]]
+      : []),
+    ...(roleModules[user.role].includes("guests")
+      ? [["guests", "guests", "Guests"]]
+      : []),
+    ...(roleModules[user.role].includes("housekeeping")
+      ? [["housekeeping", "housekeeping", "Housekeeping"]]
+      : []),
+    ...(roleModules[user.role].includes("team")
       ? [
-          ["staff", "Team"],
-          ["settings", "Hotel settings"],
+          [
+            "team",
+            "staff",
+            user.role === "manager" ? "Staff Management" : "Team",
+          ],
         ]
       : []),
-    ["profile", "My account"],
+    ...(roleModules[user.role].includes("reports")
+      ? [["reports", "reports", "Hotel Reports"]]
+      : []),
+    ...(roleModules[user.role].includes("settings")
+      ? [["settings", "settings", "Hotel settings"]]
+      : []),
+    ["profile", "profile", "My account"],
   ];
   return (
     <div className="ops-shell">
@@ -589,8 +646,8 @@ function Workspace({ admin }) {
         </Link>
         <small>OPERATIONS WORKSPACE</small>
         <nav>
-          {links.map(([path, label]) => (
-            <NavLink key={path} to={`${base}/${path}`} end={!path}>
+          {links.map(([key, path, label]) => (
+            <NavLink key={key} to={`${base}/${path}`} end={!path}>
               {label}
             </NavLink>
           ))}
@@ -621,6 +678,7 @@ function Workspace({ admin }) {
   );
 }
 function Dashboard() {
+  const { user } = useOutletContext();
   const resource = useData("/dashboard"),
     d = resource.data;
   return (
@@ -628,24 +686,38 @@ function Dashboard() {
       <p className="eyebrow">YOUR HOTEL AT A GLANCE</p>
       <h1>Operations overview</h1>
       <p className="text-secondary mb-4">
-        Live room inventory, arrivals and collected payments.
+        {user.role === "staff"
+          ? "Your assigned reservations and housekeeping work."
+          : "Live reservations, room status, arrivals, departures and staff availability."}
       </p>
       <Loading resource={resource} />
       {d && (
         <div className="row g-3">
-          {[
-            ["Total rooms", d.totalRooms],
-            ["Available rooms", d.available],
-            ["Occupied rooms", d.occupied],
-            ["Today’s arrivals", d.arrivals],
-            ["Open housekeeping tasks", d.pendingTasks],
-            ["Net receipts", currency(d.revenue)],
-            ["Outstanding balance", currency(d.outstanding)],
-            [
-              "Occupancy",
-              `${d.totalRooms ? Math.round((d.occupied / d.totalRooms) * 100) : 0}%`,
-            ],
-          ].map(([label, value]) => (
+          {(user.role === "staff"
+            ? [
+                ["Assigned reservations", d.assignedReservations],
+                ["Open housekeeping tasks", d.pendingTasks],
+              ]
+            : [
+                ["Total reservations", d.totalReservations],
+                ["Total rooms", d.totalRooms],
+                ["Available rooms", d.available],
+                ["Occupied rooms", d.occupied],
+                ["Cleaning rooms", d.cleaning],
+                ["Today’s check-ins", d.arrivals],
+                ["Today’s check-outs", d.departures],
+                [
+                  "Staff availability",
+                  `${d.staff.available} available · ${d.staff.busy} busy · ${d.staff.offDuty} off-duty`,
+                ],
+                ["Open housekeeping tasks", d.pendingTasks],
+                ["Net receipts", currency(d.revenue)],
+                ["Outstanding balance", currency(d.outstanding)],
+                [
+                  "Occupancy",
+                  `${d.totalRooms ? Math.round((d.occupied / d.totalRooms) * 100) : 0}%`,
+                ],
+              ]).map(([label, value]) => (
             <div className="col-sm-6 col-xl-3" key={label}>
               <div className="hp-card h-100">
                 <p className="text-secondary">{label}</p>
@@ -716,7 +788,8 @@ function RoomManager() {
     [editing, setEditing] = useState(null),
     [show, setShow] = useState(false),
     [error, setError] = useState(""),
-    [busy, setBusy] = useState(false);
+    [busy, setBusy] = useState(false),
+    [statusBusy, setStatusBusy] = useState(false);
   async function submit(e) {
     e.preventDefault();
     setBusy(true);
@@ -741,6 +814,18 @@ function RoomManager() {
       setError(e.message);
     } finally {
       setBusy(false);
+    }
+  }
+  async function updateRoomStatus(roomId, status) {
+    setStatusBusy(true);
+    try {
+      await api(`/rooms/${roomId}/status`, "PATCH", { status });
+      await resource.refresh();
+      setError("");
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setStatusBusy(false);
     }
   }
   return (
@@ -833,7 +918,30 @@ function RoomManager() {
           ["roomType", "Type"],
           ["capacity", "Capacity"],
           ["pricePerNight", "Rate", (r) => currency(r.pricePerNight)],
-          ["status", "Status"],
+          [
+            "status",
+            "Status",
+            (r) =>
+              editable ? (
+                <select
+                  className="form-select"
+                  aria-label={`Room ${r.roomNumber} status`}
+                  value={r.status}
+                  disabled={statusBusy}
+                  onChange={(e) => updateRoomStatus(r._id, e.target.value)}
+                >
+                  {["Available", "Cleaning", "Maintenance", "Occupied"]
+                    .filter((status) => status !== "Occupied" || r.status === status)
+                    .map((status) => (
+                      <option key={status} value={status}>
+                        {status}
+                      </option>
+                    ))}
+                </select>
+              ) : (
+                r.status
+              ),
+          ],
           [
             "actions",
             "Actions",
@@ -879,9 +987,14 @@ function RoomManager() {
 function Bookings() {
   const resource = useData("/bookings"),
     me = useData("/auth/me"),
-    settings = useData("/settings");
+    settings = useData("/settings"),
+    canManage = ["admin", "manager"].includes(me.data?.role),
+    staff = me.data?.role === "staff",
+    team = useData(canManage ? "/team" : "/health");
   const [selected, setSelected] = useState(null),
-    [action, setAction] = useState("payment"),
+    [idProof, setIdProof] = useState(null),
+    [loadingIdProof, setLoadingIdProof] = useState(false),
+    [action, setAction] = useState("check-in"),
     [form, change, setForm] = useForm({
       amount: "",
       method: "cash",
@@ -889,13 +1002,15 @@ function Bookings() {
       notes: "",
       reason: "",
       idVerified: false,
+      idProofType: "",
+      idProofNumber: "",
     }),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
     [message, setMessage] = useState("");
   const booking = resource.data?.find((b) => b._id === selected);
   const payments = useData(
-    selected ? `/bookings/${selected}/payments` : "/health",
+    selected && !staff ? `/bookings/${selected}/payments` : "/health",
   );
   async function submit(e) {
     e.preventDefault();
@@ -906,6 +1021,7 @@ function Bookings() {
       await resource.refresh();
       await payments.refresh();
       setMessage("Booking updated successfully.");
+      if (action === "check-in") setAction("check-out");
       setForm({
         amount: "",
         method: "cash",
@@ -913,6 +1029,8 @@ function Bookings() {
         notes: "",
         reason: "",
         idVerified: false,
+        idProofType: "",
+        idProofNumber: "",
       });
     } catch (e) {
       setError(e.message);
@@ -920,123 +1038,267 @@ function Bookings() {
       setBusy(false);
     }
   }
-  return (
-    <>
-      <div className="page-heading">
-        <h1>Reservations & billing</h1>
-        <Link to="/booking" className="btn btn-dark">
-          New reservation
-        </Link>
-      </div>
-      <Loading resource={resource} />
-      <Message error={error} message={message} />
-      <Table
-        rows={resource.data || []}
-        columns={[
-          ["bookingNumber", "Reference"],
-          [
-            "guest",
-            "Guest",
-            (b) => `${b.guest?.firstName} ${b.guest?.lastName}`,
-          ],
-          [
-            "rooms",
-            "Room",
-            (b) => b.rooms.map((r) => r.room?.roomNumber).join(", "),
-          ],
-          ["checkInDate", "Arrival", (b) => b.checkInDate.slice(0, 10)],
-          ["checkOutDate", "Departure", (b) => b.checkOutDate.slice(0, 10)],
-          ["bookingStatus", "Status"],
+  async function assign(bookingId, assignedTo) {
+    try {
+      await api(`/bookings/${bookingId}/assign`, "PUT", { assignedTo });
+      await resource.refresh();
+      setError("");
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+  const columns = [
+    ["bookingNumber", "Reference"],
+    [
+      "guest",
+      "Guest",
+      (b) => `${b.guest?.firstName} ${b.guest?.lastName}`,
+    ],
+    ...(staff ? [["guestPhone", "Phone", (b) => b.guest?.phone]] : []),
+    [
+      "rooms",
+      "Room",
+      (b) => b.rooms.map((r) => r.room?.roomNumber).join(", "),
+    ],
+    ["checkInDate", "Arrival", (b) => b.checkInDate.slice(0, 10)],
+    ["checkOutDate", "Departure", (b) => b.checkOutDate.slice(0, 10)],
+    ["bookingStatus", "Status"],
+    ...(!staff
+      ? [
           [
             "totalAmount",
             "Balance",
             (b) => currency(b.totalAmount - b.paidAmount),
           ],
+        ]
+      : []),
+    ...(canManage
+      ? [
           [
-            "actions",
-            "",
+            "assignedTo",
+            "Assigned staff",
             (b) => (
-              <button
-                className="btn btn-sm btn-outline-dark"
-                onClick={() => {
-                  setSelected(b._id);
-                  setError("");
-                  setMessage("");
-                }}
+              <select
+                className="form-select"
+                value={b.assignedTo?._id || ""}
+                onChange={(e) => assign(b._id, e.target.value)}
+                aria-label={`Assign ${b.bookingNumber} to staff`}
               >
-                Manage / invoice
-              </button>
+                <option value="">Unassigned</option>
+                {team.data
+                  ?.filter((user) => user.role === "staff" && user.isActive)
+                  .map((user) => (
+                    <option key={user._id} value={user._id}>
+                      {user.name}
+                    </option>
+                  ))}
+              </select>
             ),
           ],
-        ]}
+        ]
+      : []),
+    [
+      "actions",
+      "",
+      (b) => (
+        <button
+          className="btn btn-sm btn-outline-dark"
+          onClick={() => {
+            setSelected(b._id);
+            setIdProof(null);
+            setAction(
+              b.bookingStatus === "checked-in"
+                ? "check-out"
+                : b.bookingStatus === "pending"
+                  ? "cancel"
+                  : "check-in",
+            );
+            setError("");
+            setMessage("");
+          }}
+        >
+          {staff ? "Reservation details" : "Manage / invoice"}
+        </button>
+      ),
+    ],
+  ];
+  return (
+    <>
+      <div className="page-heading">
+        <h1>{staff ? "My assigned reservations" : "Reservations & billing"}</h1>
+        {canManage && (
+          <Link
+            to={`/${me.data.role}/reservations/new`}
+            className="btn btn-dark"
+          >
+            New reservation
+          </Link>
+        )}
+      </div>
+      <Loading resource={resource} />
+      <Message error={error} message={message} />
+      <Table
+        rows={resource.data || []}
+        columns={columns}
       />
       {booking && (
         <section className="hp-card mt-4 invoice-panel">
           <div className="page-heading">
-            <h2>{settings.data?.name || "Hotel Palace"} · Invoice</h2>
-            <button
-              className="btn btn-outline-dark no-print"
-              onClick={() => window.print()}
-            >
-              Print invoice
-            </button>
+            <h2>
+              {staff
+                ? "Reservation details"
+                : `${settings.data?.name || "Hotel Palace"} · Invoice`}
+            </h2>
+            {!staff && (
+              <button
+                className="btn btn-outline-dark no-print"
+                onClick={() => window.print()}
+              >
+                Print invoice
+              </button>
+            )}
           </div>
-          <p>
-            {settings.data?.address} {settings.data?.phone}
-          </p>
+          {!staff && (
+            <p>
+              {settings.data?.address} {settings.data?.phone}
+            </p>
+          )}
           <p>
             <strong>{booking.bookingNumber}</strong> ·{" "}
             {booking.guest?.firstName} {booking.guest?.lastName}
             <br />
-            {booking.guest?.email} · {booking.guest?.phone}
+            {!staff && booking.guest?.email}
+            {!staff && " · "}
+            {booking.guest?.phone}
           </p>
+          {canManage && (
+            <div className="mb-3">
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-secondary"
+                disabled={loadingIdProof}
+                onClick={async () => {
+                  if (idProof) {
+                    setIdProof(null);
+                    return;
+                  }
+                  setLoadingIdProof(true);
+                  try {
+                    setIdProof(
+                      await api(`/bookings/${booking._id}/id-proof`),
+                    );
+                  } catch (e) {
+                    setError(e.message);
+                  } finally {
+                    setLoadingIdProof(false);
+                  }
+                }}
+              >
+                {loadingIdProof
+                  ? "Loading ID proof…"
+                  : idProof
+                    ? "Hide ID proof"
+                    : "Show stored ID proof"}
+              </button>
+              {idProof && (
+                <p className="small mt-2">
+                  {idProof.idProofType
+                    ? `${idProof.idProofType}: ${idProof.idProofNumber || "No number recorded"}`
+                    : "No ID proof was recorded"}
+                </p>
+              )}
+            </div>
+          )}
           <p>
             {booking.checkInDate.slice(0, 10)} —{" "}
             {booking.checkOutDate.slice(0, 10)} · {booking.bookingStatus}
           </p>
-          <div className="bill-lines">
-            {[
-              ["Room charges", booking.roomAmount],
-              ["Tax", booking.taxAmount],
-              ["Additional charges", booking.extraCharges],
-              ["Total", booking.totalAmount],
-              ["Paid (net)", booking.paidAmount],
-              ["Balance due", booking.totalAmount - booking.paidAmount],
-            ].map(([label, value]) => (
-              <div key={label}>
-                <span>{label}</span>
-                <strong>{currency(value)}</strong>
+          {booking.rooms.map((item) => (
+            <p key={item.room?._id || item.room?.roomNumber}>
+              Room {item.room?.roomNumber} · {item.adults} guest(s)
+            </p>
+          ))}
+          {!staff && (
+            <>
+              <div className="bill-lines">
+                {[
+                  ["Room charges", booking.roomAmount],
+                  ["Tax", booking.taxAmount],
+                  ["Additional charges", booking.extraCharges],
+                  ["Total", booking.totalAmount],
+                  ["Paid (net)", booking.paidAmount],
+                  ["Balance due", booking.totalAmount - booking.paidAmount],
+                ].map(([label, value]) => (
+                  <div key={label}>
+                    <span>{label}</span>
+                    <strong>{currency(value)}</strong>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-          {booking.chargeNotes && <p>{booking.chargeNotes}</p>}
-          <h4 className="mt-4">Payment history</h4>
-          <Loading resource={payments} />
-          {Array.isArray(payments.data) &&
-            payments.data.map((p) => (
-              <p key={p._id}>
-                {new Date(p.paidAt).toLocaleString()} · {p.method} · {p.status}{" "}
-                · {currency(p.amount)}{" "}
-                {p.transactionId && `(${p.transactionId})`}
-              </p>
-            ))}
+              {booking.chargeNotes && <p>{booking.chargeNotes}</p>}
+              <h4 className="mt-4">Payment history</h4>
+              <Loading resource={payments} />
+              {Array.isArray(payments.data) &&
+                payments.data.map((p) => (
+                  <p key={p._id}>
+                    {new Date(p.paidAt).toLocaleString()} · {p.method} ·{" "}
+                    {p.status} · {currency(p.amount)}{" "}
+                    {p.transactionId && `(${p.transactionId})`}
+                  </p>
+                ))}
+            </>
+          )}
           {!["cancelled", "checked-out"].includes(booking.bookingStatus) && (
+            staff &&
+            !["confirmed", "checked-in"].includes(booking.bookingStatus) ? (
+              <p className="small text-secondary border-top pt-4 mt-4">
+                Check-in and check-out actions are available after this
+                reservation is confirmed.
+              </p>
+            ) : (
             <form onSubmit={submit} className="no-print border-top pt-4 mt-4">
               <Select
                 label="Action"
                 value={action}
                 onChange={(e) => setAction(e.target.value)}
               >
-                <option value="payment">Record manual payment received</option>
-                <option value="charges">Set additional charges</option>
-                <option value="check-in">Check in guest</option>
-                <option value="check-out">Check out guest</option>
-                <option value="cancel">Cancel reservation</option>
-                {me.data?.role !== "staff" && (
-                  <option value="refund">Record manual refund paid</option>
+                {staff ? (
+                  <>
+                    {booking.bookingStatus === "confirmed" && (
+                      <option value="check-in">Check in guest</option>
+                    )}
+                    {booking.bookingStatus === "checked-in" && (
+                      <option value="check-out">Check out guest</option>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {["confirmed", "checked-in"].includes(
+                      booking.bookingStatus,
+                    ) && (
+                      <>
+                        <option value="payment">
+                          Record manual payment received
+                        </option>
+                        <option value="charges">Set additional charges</option>
+                      </>
+                    )}
+                    {booking.bookingStatus === "confirmed" && (
+                      <option value="check-in">Check in guest</option>
+                    )}
+                    {booking.bookingStatus === "checked-in" && (
+                      <option value="check-out">Check out guest</option>
+                    )}
+                    {["pending", "confirmed"].includes(
+                      booking.bookingStatus,
+                    ) && <option value="cancel">Cancel reservation</option>}
+                    {booking.paidAmount > 0 && (
+                      <option value="refund">Record manual refund paid</option>
+                    )}
+                  </>
                 )}
               </Select>
-              {["payment", "refund", "charges"].includes(action) && (
+              {!staff && ["payment", "refund", "charges"].includes(action) && (
                 <Field
                   label={
                     action === "charges" ? "Total additional charges" : "Amount"
@@ -1050,7 +1312,7 @@ function Bookings() {
                   required
                 />
               )}
-              {["payment", "refund"].includes(action) && (
+              {!staff && ["payment", "refund"].includes(action) && (
                 <>
                   <Select
                     label="Payment method"
@@ -1076,7 +1338,7 @@ function Bookings() {
                   </p>
                 </>
               )}
-              {action === "charges" && (
+              {!staff && action === "charges" && (
                 <Field
                   label="Charge description"
                   name="notes"
@@ -1085,7 +1347,7 @@ function Bookings() {
                   required
                 />
               )}
-              {action === "cancel" && (
+              {!staff && action === "cancel" && (
                 <Field
                   label="Cancellation reason"
                   name="reason"
@@ -1095,17 +1357,52 @@ function Bookings() {
                 />
               )}
               {action === "check-in" && (
-                <label className="d-block mb-3">
-                  <input
-                    type="checkbox"
-                    checked={form.idVerified}
-                    onChange={(e) =>
-                      setForm({ ...form, idVerified: e.target.checked })
-                    }
-                    required
-                  />{" "}
-                  I have verified the guest’s identity document.
-                </label>
+                <>
+                  <label className="d-block mb-3">
+                    <input
+                      type="checkbox"
+                      checked={form.idVerified}
+                      onChange={(e) =>
+                        setForm({ ...form, idVerified: e.target.checked })
+                      }
+                      required
+                    />{" "}
+                    I have verified the guest’s identity document.
+                  </label>
+                  {canManage && (
+                    <div className="form-grid">
+                      <Select
+                        label="ID proof type (optional)"
+                        name="idProofType"
+                        value={form.idProofType}
+                        onChange={change}
+                      >
+                        <option value="">Do not record an ID number</option>
+                        {[
+                          "Aadhaar",
+                          "Passport",
+                          "Driving License",
+                          "National ID",
+                          "Other",
+                        ].map((type) => (
+                          <option key={type}>{type}</option>
+                        ))}
+                      </Select>
+                      <Field
+                        label="ID proof number (optional)"
+                        name="idProofNumber"
+                        value={form.idProofNumber}
+                        onChange={change}
+                        maxLength="100"
+                        autoComplete="off"
+                      />
+                      <p className="small text-secondary">
+                        Stored encrypted. Only Admin and Manager can access this
+                        module.
+                      </p>
+                    </div>
+                  )}
+                </>
               )}
               {action === "check-out" && (
                 <p>
@@ -1117,12 +1414,13 @@ function Bookings() {
                 {busy ? "Saving…" : "Apply action"}
               </button>
             </form>
+            )
           )}
           <button
             className="btn btn-light mt-3 no-print"
             onClick={() => setSelected(null)}
           >
-            Close invoice
+            {staff ? "Close details" : "Close invoice"}
           </button>
         </section>
       )}
@@ -1153,9 +1451,11 @@ function Guests() {
   );
 }
 function Housekeeping() {
+  const { user } = useOutletContext(),
+    canManage = ["admin", "manager"].includes(user.role);
   const resource = useData("/housekeeping"),
-    rooms = useData("/rooms"),
-    users = useData("/team");
+    rooms = useData(canManage ? "/rooms" : "/health"),
+    users = useData(canManage ? "/team" : "/health");
   const [form, change] = useForm({
       room: "",
       taskType: "cleaning",
@@ -1183,7 +1483,8 @@ function Housekeeping() {
       <h1 className="mb-4">Housekeeping & maintenance</h1>
       <Loading resource={resource} />
       <Message error={error} />
-      <form onSubmit={submit} className="hp-card mb-4">
+      {canManage && (
+        <form onSubmit={submit} className="hp-card mb-4">
         <div className="form-grid">
           <Select
             label="Room"
@@ -1233,19 +1534,32 @@ function Housekeeping() {
         <button className="btn btn-dark" disabled={busy}>
           Create task
         </button>
-      </form>
+        </form>
+      )}
       <Table
         rows={resource.data || []}
         columns={[
           ["room", "Room", (r) => r.room?.roomNumber],
           ["taskType", "Task"],
-          [
-            "assignedTo",
-            "Assigned to",
-            (r) => r.assignedTo?.name || "Unassigned",
-          ],
+          ...(canManage
+            ? [
+                [
+                  "assignedTo",
+                  "Assigned to",
+                  (r) => r.assignedTo?.name || "Unassigned",
+                ],
+              ]
+            : []),
           ["notes", "Notes"],
           ["status", "Status"],
+          [
+            "completedAt",
+            "Completed at",
+            (r) =>
+              r.completedAt
+                ? new Date(r.completedAt).toLocaleString()
+                : "—",
+          ],
           [
             "actions",
             "Update",
@@ -1284,8 +1598,9 @@ function Housekeeping() {
   );
 }
 function Team() {
-  const resource = useData("/users"),
-    me = useData("/auth/me"),
+  const { user } = useOutletContext(),
+    managerView = user.role === "manager",
+    resource = useData(managerView ? "/team" : "/users"),
     [form, change, setForm] = useForm({
       name: "",
       email: "",
@@ -1325,10 +1640,47 @@ function Team() {
   }
   return (
     <>
-      <h1 className="mb-4">Hotel team</h1>
+      <h1 className="mb-4">
+        {managerView ? "Staff management" : "Hotel team"}
+      </h1>
       <Loading resource={resource} />
       <Message error={error} />
-      {me.data?.role === "admin" && (
+      {managerView && resource.data && (
+        <>
+          <p className="text-secondary">
+            Busy staff have an open housekeeping assignment or checked-in
+            reservation. Inactive accounts are off-duty.
+          </p>
+          <div className="row g-3 mb-4">
+            {[
+              ["Total staff", resource.data.length],
+              [
+                "Available",
+                resource.data.filter((user) => user.availability === "available")
+                  .length,
+              ],
+              [
+                "Busy",
+                resource.data.filter((user) => user.availability === "busy")
+                  .length,
+              ],
+              [
+                "Off-duty",
+                resource.data.filter((user) => user.availability === "off-duty")
+                  .length,
+              ],
+            ].map(([label, count]) => (
+              <div className="col-sm-6 col-xl-3" key={label}>
+                <div className="hp-card h-100">
+                  <p className="text-secondary">{label}</p>
+                  <h2>{count}</h2>
+                </div>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+      {user.role === "admin" && (
         <form onSubmit={submit} className="hp-card mb-4">
           <h3>
             {editing ? "Edit account / reset password" : "Create account"}
@@ -1391,30 +1743,126 @@ function Team() {
       )}
       <Table
         rows={resource.data || []}
-        columns={[
-          ["name", "Name"],
-          ["email", "Email"],
-          ["role", "Role"],
-          ["isActive", "Active", (r) => (r.isActive ? "Yes" : "No")],
-          [
-            "actions",
-            "",
-            (r) =>
-              me.data?.role === "admin" &&
-              r._id !== me.data._id && (
-                <button
-                  className="btn btn-sm btn-outline-dark"
-                  onClick={() => {
-                    setEditing(r._id);
-                    setForm({ ...r, password: "" });
-                  }}
-                >
-                  Edit / reset
-                </button>
-              ),
-          ],
-        ]}
+        columns={
+          managerView
+            ? [
+                ["name", "Name"],
+                [
+                  "availability",
+                  "Availability",
+                  (r) =>
+                    r.availability === "off-duty"
+                      ? "Off-duty"
+                      : r.availability,
+                ],
+                ["isActive", "Account active", (r) => (r.isActive ? "Yes" : "No")],
+              ]
+            : [
+                ["name", "Name"],
+                ["email", "Email"],
+                ["role", "Role"],
+                ["isActive", "Active", (r) => (r.isActive ? "Yes" : "No")],
+                [
+                  "actions",
+                  "",
+                  (r) =>
+                    user.role === "admin" &&
+                    r._id !== user._id && (
+                      <button
+                        className="btn btn-sm btn-outline-dark"
+                        onClick={() => {
+                          setEditing(r._id);
+                          setForm({ ...r, password: "" });
+                        }}
+                      >
+                        Edit / reset
+                      </button>
+                    ),
+                ],
+              ]
+        }
       />
+    </>
+  );
+}
+function Reports() {
+  const resource = useData("/reports"),
+    report = resource.data;
+  const sections = report
+    ? [
+        [
+          "Reservations · all time",
+          [
+            ["Total", report.reservations.total],
+            ["Pending", report.reservations.pending],
+            ["Confirmed", report.reservations.confirmed],
+            ["Checked in", report.reservations.checkedIn],
+            ["Checked out", report.reservations.checkedOut],
+            ["Cancelled", report.reservations.cancelled],
+            ["Outstanding balance", currency(report.reservations.outstanding)],
+          ],
+        ],
+        [
+          "Rooms · active inventory",
+          [
+            ["Total", report.rooms.total],
+            ["Available", report.rooms.available],
+            ["Occupied", report.rooms.occupied],
+            ["Cleaning", report.rooms.cleaning],
+            ["Maintenance", report.rooms.maintenance],
+          ],
+        ],
+        [
+          "Housekeeping · all time",
+          [
+            ["Total tasks", report.housekeeping.total],
+            ["Pending", report.housekeeping.pending],
+            ["In progress", report.housekeeping.inProgress],
+            ["Completed", report.housekeeping.completed],
+          ],
+        ],
+        [
+          "Payments · all time",
+          [
+            ["Received", currency(report.payments.received)],
+            ["Refunded", currency(report.payments.refunded)],
+            ["Net receipts", currency(report.payments.net)],
+          ],
+        ],
+      ]
+    : [];
+  return (
+    <>
+      <h1 className="mb-2">Hotel reports</h1>
+      <p className="text-secondary">
+        Live summaries calculated from reservation, room, housekeeping and
+        payment records.
+        {report &&
+          ` Updated ${new Date(report.generatedAt).toLocaleString()}.`}
+      </p>
+      <Loading resource={resource} />
+      {report && (
+        <div className="row g-3">
+          {sections.map(([title, metrics]) => (
+            <section className="col-md-6" key={title}>
+              <div className="hp-card h-100">
+                <h2 className="h4">{title}</h2>
+                <dl className="mb-0">
+                  {metrics.map(([label, value]) => (
+                    <div
+                      className="d-flex justify-content-between gap-3 py-2 border-bottom"
+                      key={label}
+                    >
+                      <dt className="mb-0 fw-normal">{label}</dt>
+                      <dd className="mb-0 fw-semibold">{value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            </section>
+          ))}
+        </div>
+      )}
     </>
   );
 }
@@ -1585,25 +2033,39 @@ export default function HotelApp() {
         <Route path="/rooms/:id" element={<RoomDetails />} />
         <Route path="/booking" element={<Booking />} />
         <Route path="/booking/:id" element={<Booking />} />
-        {["admin", "staff"].map((area) => (
+        {["admin", "manager", "staff"].map((role) => (
           <Route
-            key={area}
-            path={`/${area}`}
-            element={<Workspace admin={area === "admin"} />}
+            key={role}
+            path={`/${role}`}
+            element={<Workspace role={role} />}
           >
             <Route index element={<Dashboard />} />
             <Route path="bookings" element={<Bookings />} />
             <Route path="reservations" element={<Bookings />} />
-            <Route path="check-in" element={<Bookings />} />
-            <Route path="check-out" element={<Bookings />} />
-            <Route path="rooms" element={<RoomManager />} />
-            <Route path="guests" element={<Guests />} />
+            {role !== "staff" && (
+              <Route
+                path="reservations/new"
+                element={<Booking internal />}
+              />
+            )}
+            {roleModules[role].includes("rooms") && (
+              <Route path="rooms" element={<RoomManager />} />
+            )}
+            {roleModules[role].includes("guests") && (
+              <Route path="guests" element={<Guests />} />
+            )}
             <Route path="housekeeping" element={<Housekeeping />} />
-            {area === "admin" && <Route path="staff" element={<Team />} />}
-            {area === "admin" && (
+            {roleModules[role].includes("team") && (
+              <Route path="staff" element={<Team />} />
+            )}
+            {roleModules[role].includes("reports") && (
+              <Route path="reports" element={<Reports />} />
+            )}
+            {roleModules[role].includes("settings") && (
               <Route path="settings" element={<Settings />} />
             )}
             <Route path="profile" element={<Profile />} />
+            <Route path="*" element={<Navigate to={`/${role}`} replace />} />
           </Route>
         ))}
         <Route

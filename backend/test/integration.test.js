@@ -30,6 +30,7 @@ async function request(path, method = "GET", body, session = cookie) {
   };
 }
 before(async () => {
+  process.env.ID_PROOF_ENCRYPTION_KEY = "ab".repeat(32);
   db = await MongoMemoryReplSet.create({
     replSet: { count: 1 },
     binary: { version: "7.0.14" },
@@ -89,8 +90,8 @@ test("access control, booking concurrency, payment and housekeeping lifecycle", 
     phone: "1234567890",
   };
   const responses = await Promise.all([
-    request("/bookings", "POST", body, null),
-    request("/bookings", "POST", body, null),
+    request("/public/bookings", "POST", body, null),
+    request("/public/bookings", "POST", body, null),
   ]);
   assert.deepEqual(responses.map((r) => r.status).sort(), [201, 409]);
   assert.equal(await Reservation.countDocuments(), 1);
@@ -112,8 +113,23 @@ test("access control, booking concurrency, payment and housekeeping lifecycle", 
     400,
   );
   assert.equal(
-    (await request(path + "/check-in", "POST", { idVerified: true })).status,
+    (
+      await request(path + "/check-in", "POST", {
+        idVerified: true,
+        idProofType: "Aadhaar",
+        idProofNumber: "123412341234",
+      })
+    ).status,
     200,
+  );
+  const guestWithProof = await Guest.findById(booking.guest).select(
+    "+idProofNumberEncrypted",
+  );
+  assert.equal(guestWithProof.idProofType, "Aadhaar");
+  assert.notEqual(guestWithProof.idProofNumberEncrypted, "123412341234");
+  assert.deepEqual(
+    (await request(path + "/id-proof")).data,
+    { idProofType: "Aadhaar", idProofNumber: "123412341234" },
   );
   assert.equal((await Room.findById(room._id)).status, "Occupied");
   assert.equal((await request(path + "/check-out", "POST", {})).status, 400);
@@ -151,11 +167,54 @@ test("access control, booking concurrency, payment and housekeeping lifecycle", 
     role: "staff",
   });
   assert.equal(staff.status, 201);
+  assert.equal(
+    (
+      await request(`/bookings/${booking._id}/assign`, "PUT", {
+        assignedTo: staff.data._id,
+      })
+    ).status,
+    200,
+  );
   const staffLogin = await request(
     "/auth/login",
     "POST",
     { email: "staff@example.com", password: "StaffPassword123!" },
     null,
+  );
+  const staffSession = staffLogin.cookie;
+  const staffBookings = await request("/bookings", "GET", null, staffLogin.cookie);
+  assert.equal(staffBookings.status, 200);
+  assert.equal(staffBookings.data.length, 1);
+  assert.equal(staffBookings.data[0].guest.email, undefined);
+  assert.equal(staffBookings.data[0].totalAmount, undefined);
+  assert.equal(
+    (await request("/guests", "GET", null, staffLogin.cookie)).status,
+    403,
+  );
+  assert.equal(
+    (
+      await request(
+        `/bookings/${booking._id}/id-proof`,
+        "GET",
+        null,
+        staffLogin.cookie,
+      )
+    ).status,
+    403,
+  );
+  assert.equal(
+    (await request("/bookings", "POST", body, null)).status,
+    401,
+  );
+  assert.equal(
+    (await request("/bookings", "POST", body, staffSession)).status,
+    403,
+  );
+  assert.deepEqual(
+    Object.keys(await request("/dashboard", "GET", null, staffLogin.cookie)
+      .then((response) => response.data))
+      .sort(),
+    ["assignedReservations", "pendingTasks"],
   );
   assert.equal(
     (await request("/users", "POST", { name: "Hack" }, staffLogin.cookie))
@@ -164,6 +223,78 @@ test("access control, booking concurrency, payment and housekeeping lifecycle", 
   );
   assert.equal(
     (await request("/settings", "PUT", {}, staffLogin.cookie)).status,
+    403,
+  );
+  const manager = await request(
+    "/users",
+    "POST",
+    {
+      name: "Manager",
+      email: "manager@example.com",
+      password: "ManagerPassword123!",
+      phone: "12345",
+      role: "manager",
+    },
+    cookie,
+  );
+  assert.equal(manager.status, 201);
+  const managerLogin = await request(
+    "/auth/login",
+    "POST",
+    { email: "manager@example.com", password: "ManagerPassword123!" },
+    null,
+  );
+  const internalStart = new Date();
+  internalStart.setUTCDate(internalStart.getUTCDate() + 10);
+  const internalEnd = new Date(internalStart);
+  internalEnd.setUTCDate(internalEnd.getUTCDate() + 2);
+  const internalBooking = await request(
+    "/bookings",
+    "POST",
+    {
+      ...body,
+      checkIn: internalStart.toISOString().slice(0, 10),
+      checkOut: internalEnd.toISOString().slice(0, 10),
+    },
+    managerLogin.cookie,
+  );
+  assert.equal(internalBooking.status, 201);
+  assert.equal(
+    (
+      await Reservation.findOne({
+        bookingNumber: internalBooking.data.bookingNumber,
+      })
+    ).bookingSource,
+    "reception",
+  );
+  const internalRecord = await Reservation.findOne({
+    bookingNumber: internalBooking.data.bookingNumber,
+  });
+  const staffVisibleBookings = await request(
+    "/bookings",
+    "GET",
+    null,
+    staffSession,
+  );
+  assert.equal(staffVisibleBookings.data.length, 1);
+  assert.equal(String(staffVisibleBookings.data[0]._id), String(booking._id));
+  assert.equal(
+    (
+      await request(
+        `/bookings/${internalRecord._id}/check-in`,
+        "POST",
+        { idVerified: true },
+        staffSession,
+      )
+    ).status,
+    403,
+  );
+  assert.equal(
+    (await request("/users", "GET", null, managerLogin.cookie)).status,
+    403,
+  );
+  assert.equal(
+    (await request("/settings", "PUT", {}, managerLogin.cookie)).status,
     403,
   );
   assert.equal(
@@ -226,14 +357,15 @@ test("room administration, tax snapshots, adjacent stays, refunds and account de
     phone: "12345678",
   };
   assert.equal(
-    (await request("/bookings", "POST", { ...body, adults: 3 }, null)).status,
+    (await request("/public/bookings", "POST", { ...body, adults: 3 }, null))
+      .status,
     409,
   );
-  const booking = await request("/bookings", "POST", body, null);
+  const booking = await request("/public/bookings", "POST", body, null);
   assert.equal(booking.status, 201);
   assert.equal(booking.data.totalAmount, 2200);
   const adjacent = await request(
-    "/bookings",
+    "/public/bookings",
     "POST",
     { ...body, checkIn: day(7), checkOut: day(9) },
     null,
@@ -269,7 +401,11 @@ test("room administration, tax snapshots, adjacent stays, refunds and account de
   );
   assert.equal(
     (await request("/team", "GET", null, staffLogin.cookie)).status,
-    200,
+    403,
+  );
+  assert.equal(
+    (await request("/reports", "GET", null, staffLogin.cookie)).status,
+    403,
   );
   assert.equal(
     (
@@ -336,6 +472,287 @@ test("room administration, tax snapshots, adjacent stays, refunds and account de
   assert.equal(csrf.status, 403);
 });
 
+test("manager staff, reports, room status, housekeeping and reservation actions", async () => {
+  const managerLogin = await request(
+    "/auth/login",
+    "POST",
+    { email: "manager@example.com", password: "ManagerPassword123!" },
+    null,
+  );
+  assert.equal(managerLogin.status, 200);
+  const managerSession = managerLogin.cookie;
+  const staff = await request(
+    "/users",
+    "POST",
+    {
+      name: "Operations Staff",
+      email: "operations-staff@example.com",
+      password: "OperationsPassword123!",
+      phone: "12345",
+      role: "staff",
+    },
+    cookie,
+  );
+  assert.equal(staff.status, 201);
+
+  const team = await request("/team", "GET", null, managerSession);
+  assert.equal(team.status, 200);
+  assert.equal(
+    team.data.find((user) => user._id === staff.data._id).availability,
+    "available",
+  );
+  assert.equal(team.data.find((user) => user._id === staff.data._id).email, undefined);
+  assert.equal(team.data.find((user) => user._id === staff.data._id).phone, undefined);
+  assert.equal(
+    (await request("/users", "GET", null, managerSession)).status,
+    403,
+  );
+  assert.equal(
+    (await request("/users", "POST", { name: "Not allowed" }, managerSession))
+      .status,
+    403,
+  );
+  assert.equal((await request("/reports", "GET", null, managerSession)).status, 200);
+  assert.equal((await request("/reports", "GET", null, null)).status, 401);
+
+  const taskRoom = await request(
+    "/rooms",
+    "POST",
+    {
+      roomNumber: "303",
+      roomType: "Standard",
+      floor: 3,
+      capacity: 2,
+      pricePerNight: 1000,
+      description: "Operations test room",
+    },
+    managerSession,
+  );
+  assert.equal(taskRoom.status, 201);
+  const managerUser = await User.findOne({ email: "manager@example.com" });
+  assert.equal(
+    (
+      await request(
+        "/housekeeping",
+        "POST",
+        {
+          room: taskRoom.data._id,
+          taskType: "cleaning",
+          assignedTo: managerUser._id,
+        },
+        managerSession,
+      )
+    ).status,
+    400,
+  );
+  const task = await request(
+    "/housekeeping",
+    "POST",
+    {
+      room: taskRoom.data._id,
+      taskType: "cleaning",
+      assignedTo: staff.data._id,
+    },
+    managerSession,
+  );
+  assert.equal(task.status, 201);
+  const busyTeam = await request("/team", "GET", null, managerSession);
+  assert.equal(
+    busyTeam.data.find((user) => user._id === staff.data._id).availability,
+    "busy",
+  );
+  const busyDashboard = await request("/dashboard", "GET", null, managerSession);
+  assert.ok(busyDashboard.data.staff.busy >= 1);
+  assert.ok(busyDashboard.data.staff.offDuty >= 1);
+  assert.equal(
+    (
+      await request(
+        `/rooms/${taskRoom.data._id}/status`,
+        "PATCH",
+        { status: "Available" },
+        managerSession,
+      )
+    ).status,
+    409,
+  );
+
+  const staffLogin = await request(
+    "/auth/login",
+    "POST",
+    { email: "operations-staff@example.com", password: "OperationsPassword123!" },
+    null,
+  );
+  assert.equal(staffLogin.status, 200);
+  assert.equal(
+    (
+      await request(
+        `/housekeeping/${task.data._id}`,
+        "PUT",
+        { status: "in-progress" },
+        staffLogin.cookie,
+      )
+    ).status,
+    200,
+  );
+  const completed = await request(
+    `/housekeeping/${task.data._id}`,
+    "PUT",
+    { status: "completed" },
+    staffLogin.cookie,
+  );
+  assert.equal(completed.status, 200);
+  assert.ok(completed.data.completedAt);
+  assert.equal((await Room.findById(taskRoom.data._id)).status, "Available");
+  const availableTeam = await request("/team", "GET", null, managerSession);
+  assert.equal(
+    availableTeam.data.find((user) => user._id === staff.data._id).availability,
+    "available",
+  );
+  assert.equal(
+    (await request("/team", "GET", null, staffLogin.cookie)).status,
+    403,
+  );
+  assert.equal(
+    (
+      await request(
+        `/rooms/${taskRoom.data._id}/status`,
+        "PATCH",
+        { status: "Maintenance" },
+        managerSession,
+      )
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await request(
+        `/rooms/${taskRoom.data._id}/status`,
+        "PATCH",
+        { status: "Available" },
+        managerSession,
+      )
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await request(
+        `/rooms/${taskRoom.data._id}/status`,
+        "PATCH",
+        { status: "Occupied" },
+        managerSession,
+      )
+    ).status,
+    400,
+  );
+
+  const departure = new Date(`${hotelDate()}T00:00:00.000Z`);
+  departure.setUTCDate(departure.getUTCDate() + 1);
+  const reservationRoom = await request(
+    "/rooms",
+    "POST",
+    {
+      roomNumber: "304",
+      roomType: "Standard",
+      floor: 3,
+      capacity: 2,
+      pricePerNight: 0,
+      description: "Check-in test room",
+    },
+    managerSession,
+  );
+  assert.equal(reservationRoom.status, 201);
+  const reservation = await request(
+    "/bookings",
+    "POST",
+    {
+      roomId: reservationRoom.data._id,
+      checkIn: hotelDate(),
+      checkOut: departure.toISOString().slice(0, 10),
+      adults: 1,
+      firstName: "Manager",
+      lastName: "Guest",
+      email: "manager-guest@example.com",
+      phone: "1234567890",
+    },
+    managerSession,
+  );
+  assert.equal(reservation.status, 201);
+  const reservationRecord = await Reservation.findOne({
+    bookingNumber: reservation.data.bookingNumber,
+  });
+  const checkIn = await request(
+    `/bookings/${reservationRecord._id}/check-in`,
+    "POST",
+    { idVerified: true },
+    managerSession,
+  );
+  assert.equal(checkIn.status, 200, checkIn.data.message);
+  assert.equal((await Room.findById(reservationRoom.data._id)).status, "Occupied");
+  assert.equal(
+    (
+      await request(
+        `/rooms/${reservationRoom.data._id}/status`,
+        "PATCH",
+        { status: "Available" },
+        managerSession,
+      )
+    ).status,
+    409,
+  );
+  assert.equal(
+    (
+      await request(
+        `/bookings/${reservationRecord._id}/check-out`,
+        "POST",
+        {},
+        managerSession,
+      )
+    ).status,
+    200,
+  );
+  assert.equal(
+    (await Room.findById(reservationRoom.data._id)).status,
+    "Cleaning",
+  );
+  const dueRoom = await Room.create({
+    roomNumber: "305",
+    roomType: "Standard",
+    floor: 3,
+    capacity: 2,
+    pricePerNight: 0,
+    description: "Departure dashboard fixture",
+    status: "Occupied",
+  });
+  const dueGuest = await Guest.create({
+    firstName: "Due",
+    lastName: "Checkout",
+    email: "due-checkout@example.com",
+    phone: "1234567890",
+  });
+  const today = new Date(`${hotelDate()}T00:00:00.000Z`);
+  const yesterday = new Date(today);
+  yesterday.setUTCDate(yesterday.getUTCDate() - 1);
+  await Reservation.create({
+    bookingNumber: "HP-TEST-DUE-CHECKOUT",
+    guest: dueGuest._id,
+    rooms: [{ room: dueRoom._id, ratePerNight: 0, adults: 1 }],
+    checkInDate: yesterday,
+    checkOutDate: today,
+    bookingStatus: "checked-in",
+    assignedTo: staff.data._id,
+  });
+  const dashboard = await request("/dashboard", "GET", null, managerSession);
+  assert.equal(dashboard.data.totalReservations, await Reservation.countDocuments());
+  assert.ok(dashboard.data.arrivals >= 1);
+  assert.ok(dashboard.data.departures >= 1);
+  assert.equal(dashboard.data.cleaning, 1);
+  const report = await request("/reports", "GET", null, managerSession);
+  assert.equal(report.data.reservations.checkedOut, 2);
+  assert.equal(report.data.rooms.cleaning, 1);
+  assert.ok(report.data.housekeeping.completed >= 1);
+});
+
 test("Razorpay order, signature verification and webhook settlement are idempotent", async () => {
   const orders = new Map();
   let nextOrder = 1;
@@ -389,7 +806,7 @@ test("Razorpay order, signature verification and webhook settlement are idempote
       email: "razor@example.com",
       phone: "1234567890",
     };
-    const created = await request("/bookings", "POST", bookingBody, null);
+    const created = await request("/public/bookings", "POST", bookingBody, null);
     assert.equal(created.status, 201);
     const order = await request(
       `/public/bookings/${created.data.bookingNumber}/razorpay/order`,

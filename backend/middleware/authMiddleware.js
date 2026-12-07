@@ -31,3 +31,31 @@ export const roles =
     allowed.includes(req.user.role)
       ? next()
       : res.status(403).json({ message: "Permission denied" });
+
+export const moduleAccess = Object.freeze({
+  admin: [
+    "dashboard",
+    "reservations",
+    "rooms",
+    "guests",
+    "housekeeping",
+    "team",
+    "reports",
+    "settings",
+  ],
+  manager: [
+    "dashboard",
+    "reservations",
+    "rooms",
+    "guests",
+    "housekeeping",
+    "team",
+    "reports",
+  ],
+  staff: ["dashboard", "reservations", "housekeeping"],
+});
+
+export const requireModule = (module) => (req, res, next) =>
+  moduleAccess[req.user.role]?.includes(module)
+    ? next()
+    : res.status(403).json({ message: "Permission denied" });

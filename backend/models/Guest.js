@@ -32,7 +32,11 @@ const guestSchema = new mongoose.Schema(
     },
     idProofType: {
       type: String,
-      enum: ['Passport', 'Driving License', 'National ID', 'Other'],
+      enum: ['Aadhaar', 'Passport', 'Driving License', 'National ID', 'Other'],
+    },
+    idProofNumberEncrypted: {
+      type: String,
+      select: false,
     },
     idVerified: {
       type: Boolean,

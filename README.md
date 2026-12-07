@@ -4,17 +4,32 @@ Single-hotel management MVP using React/Vite, Express and MongoDB. Public room d
 
 ## Implemented
 
-- HttpOnly cookie login/logout, eight-hour sessions, server-side admin/manager/staff permissions, profile updates and password changes that invalidate sessions.
+- HttpOnly cookie login/logout, eight-hour sessions, server-side role/module permissions, profile updates and password changes that invalidate sessions.
 - Room creation/editing/deactivation, images, capacity, prices, amenities and date availability.
 - Guest records, confirmed reservations, server-calculated totals, tax snapshots and cancellation.
 - Transactional overlap protection: concurrent requests for the same room cannot both reserve overlapping dates.
-- ID verification at check-in, payment and refund recording, additional charges, printable invoices and balance validation at checkout.
+- Optional ID-proof recording at check-in. Full numbers are encrypted with AES-256-GCM and visible only to Admin/Manager on request.
 - Checkout creates a cleaning task. Completing all room tasks makes the room available again.
-- Housekeeping assignment, team administration, administrator-assisted password resets, hotel settings and live operational totals.
+- Housekeeping assignment and completion tracking, team administration, administrator-assisted password resets, hotel settings, live operational totals and role-protected hotel reports.
 
 ## Run with your own persistent database
 
-Use Node.js 22.12+ or 24+. MongoDB must be a **replica set** (including Atlas); transactions intentionally fail on a standalone MongoDB server. Use an existing replica set or initialize a local single-node replica set before starting.
+Use Node.js 22.12+ or 24+. MongoDB must be a **replica set** (including Atlas) or a transaction-capable mongos. EHMS uses transactions for reservations, payments and housekeeping; a standalone MongoDB server will not work, even with `retryWrites=false`.
+
+For a local MongoDB service, configure its `mongod.cfg` with a replica-set name:
+
+```yaml
+replication:
+  replSetName: rs0
+```
+
+Restart the MongoDB service, then initialize the replica set once:
+
+```powershell
+mongosh "mongodb://127.0.0.1:27017/admin" --eval "rs.initiate()"
+```
+
+Set `MONGO_URI` to the same replica-set name and your existing database name, for example `mongodb://127.0.0.1:27017/hotel_palace?replicaSet=rs0&retryWrites=false`. For hosted MongoDB, choose a transaction-capable replica-set deployment. The backend now checks this requirement at startup and reports a specific error instead of failing later during a booking.
 
 In `backend`:
 
@@ -22,11 +37,13 @@ In `backend`:
 npm.cmd install
 Copy-Item .env.example .env
 # Edit .env: set MONGO_URI, ADMIN_EMAIL and a strong ADMIN_PASSWORD (10–72 bytes).
+# Generate ID_PROOF_ENCRYPTION_KEY with:
+# node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 npm.cmd run seed
 npm.cmd start
 ```
 
-Seed creates the first administrator only if no admin exists. It inserts three starter rooms without overwriting existing rooms. Remove ADMIN_PASSWORD from .env after setup. Sign in with the credentials you supplied.
+Set the generated key as `ID_PROOF_ENCRYPTION_KEY` in `.env` if you want to record ID numbers. Keep the key secret and backed up; losing it makes stored ID numbers unrecoverable. Seed creates the first administrator only if no admin exists. It inserts three starter rooms without overwriting existing rooms. Remove ADMIN_PASSWORD from .env after setup. Sign in with the credentials you supplied.
 
 In a second terminal, in `client`:
 
@@ -53,12 +70,14 @@ If port 5000 is already used, start the demo with `$env:PORT=5001; npm.cmd run d
 ## Daily workflow
 
 1. Configure hotel contact information and tax rate in Hotel settings.
-2. Add rooms and team accounts. Admin can manage all accounts; managers manage hotel operations; staff operate reception and housekeeping.
-3. Create a reservation from the public booking page (also linked from the workspace).
-4. In Reservations, open Manage / invoice. Verify guest ID and check in during the booked stay.
+2. Add rooms and team accounts. Admin has all modules; Manager has reservations, rooms, guests, housekeeping, read-only staff availability and reports; Staff has assigned reservations and assigned housekeeping tasks. Only Admin manages user accounts and hotel settings. Admin/Manager manage refunds.
+3. Guests reserve through the separate public booking page. Admin/Manager can also create a reception reservation from their workspace. The public reservation API is `/api/public/bookings`; internal reservation APIs require login.
+4. In Reservations, assign bookings to staff. Staff sees only their assigned bookings (reference, guest name/phone, room, dates and status), with check-in/check-out actions. Admin/Manager can open Manage / invoice, optionally record ID proof, and check guests in or out.
 5. Record funds actually received, including method and external reference. Add extra charges as needed.
 6. Collect the full balance, check out, then complete the generated housekeeping task.
 7. To cancel a paid upcoming reservation, record the actual refund with a manager/admin account before cancellation.
+
+The Manager overview and Hotel Reports are calculated from MongoDB records. Staff are shown as busy when assigned an open housekeeping task or checked-in reservation, available when active without those assignments, and off-duty when their account is inactive. Room status can be set to Cleaning or Maintenance only when there are no active reservations; a room cannot be set Available while occupied or while housekeeping tasks remain open. Check-in/out updates occupied and cleaning status automatically.
 
 Forgotten staff passwords can be reset by an administrator in Team. For a forgotten administrator password, set ADMIN_EMAIL and ADMIN_PASSWORD in the backend environment and run `npm.cmd run reset-admin`; remove the password from .env afterward. Email password recovery is not configured. Accounts are created by administrators; there is no public staff signup.
 
@@ -86,7 +105,7 @@ npm.cmd run lint
 npm.cmd run build
 ```
 
-Integration tests use an isolated MongoDB replica set, never your configured database. They cover authorization, concurrent booking conflicts, rollback, check-in dates/ID checks, payments, checkout, housekeeping and session invalidation.
+Integration tests use an isolated MongoDB replica set, never your configured database. They cover role/module authorization, public and internal booking flows, assigned-record visibility, encrypted ID proof, concurrent booking conflicts, rollback, manager dashboard and reports, staff availability, room status transitions, check-in dates/ID checks, payments, checkout, housekeeping and session invalidation.
 
 ## Deployment and scope
 

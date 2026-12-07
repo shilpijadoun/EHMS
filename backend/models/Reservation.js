@@ -87,6 +87,10 @@ const reservationSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
     },
+    assignedTo: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+    },
     checkedInAt: Date,
     checkedOutAt: Date,
     cancellationReason: String,

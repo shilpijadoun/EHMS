@@ -17,7 +17,13 @@ import Housekeeping from "./models/Housekeeping.js";
 import Settings from "./models/Settings.js";
 import Session from "./models/Session.js";
 import RazorpayWebhookEvent from "./models/RazorpayWebhookEvent.js";
-import { auth, roles, hash } from "./middleware/authMiddleware.js";
+import {
+  auth,
+  roles,
+  hash,
+  requireModule,
+} from "./middleware/authMiddleware.js";
+import { decryptIdProof, encryptIdProof } from "./security/idProof.js";
 import {
   fail,
   dates,
@@ -200,6 +206,10 @@ function limit(req, res, next) {
   next();
 }
 const management = roles("admin", "manager");
+const reservationAccess = requireModule("reservations");
+const housekeepingAccess = requireModule("housekeeping");
+const teamAccess = requireModule("team");
+const reportsAccess = requireModule("reports");
 const transaction = (work) => mongoose.connection.transaction(work);
 const overlap = (room, start, end) => ({
   "rooms.room": room,
@@ -258,7 +268,7 @@ app.get("/api/settings", async (req, res) =>
     },
   ),
 );
-app.put("/api/settings", auth, management, async (req, res) => {
+app.put("/api/settings", auth, roles("admin"), async (req, res) => {
   const taxPercent = money(req.body.taxPercent);
   if (taxPercent > 100) fail("Tax must be between 0 and 100");
   res.json(
@@ -348,6 +358,48 @@ app.put("/api/rooms/:id", auth, management, async (req, res) => {
   });
   res.json(result);
 });
+app.patch("/api/rooms/:id/status", auth, management, async (req, res) => {
+  let result;
+  await transaction(async (session) => {
+    const room = await Room.findOne({
+      _id: req.params.id,
+      isActive: true,
+    }).session(session);
+    if (!room) fail("Room not found", 404);
+    const status = req.body.status;
+    if (!["Available", "Cleaning", "Maintenance"].includes(status))
+      fail("Choose Available, Cleaning or Maintenance");
+    if (
+      status !== "Available" &&
+      (await Reservation.exists({
+        "rooms.room": room._id,
+        bookingStatus: { $in: ["pending", "confirmed", "checked-in"] },
+      }).session(session))
+    )
+      fail("Cannot block a room with active reservations", 409);
+    if (
+      status === "Available" &&
+      (await Reservation.exists({
+        "rooms.room": room._id,
+        bookingStatus: "checked-in",
+      }).session(session))
+    )
+      fail("Cannot make an occupied room available", 409);
+    if (
+      status === "Available" &&
+      (await Housekeeping.exists({
+        room: room._id,
+        status: { $ne: "completed" },
+      }).session(session))
+    )
+      fail("Complete active housekeeping tasks before making the room available", 409);
+    room.status = status;
+    room.bookingVersion++;
+    await room.save({ session });
+    result = room;
+  });
+  res.json(result);
+});
 app.delete("/api/rooms/:id", auth, management, async (req, res) => {
   await transaction(async (session) => {
     const room = await Room.findById(req.params.id).session(session);
@@ -365,15 +417,44 @@ app.delete("/api/rooms/:id", auth, management, async (req, res) => {
   });
   res.json({ success: true });
 });
-app.get("/api/users", auth, management, async (req, res) =>
+app.get("/api/users", auth, roles("admin"), async (req, res) =>
   res.json(await User.find().sort({ name: 1 })),
 );
-app.get("/api/team", auth, async (req, res) =>
-  res.json(
-    await User.find({ isActive: true })
-      .select("name role isActive")
-      .sort({ name: 1 }),
-  ),
+async function staffAvailability() {
+  const staff = await User.find({ role: "staff" })
+    .select("name role isActive")
+    .sort({ name: 1 })
+    .lean();
+  const activeIds = staff.filter((user) => user.isActive).map((user) => user._id);
+  const [taskAssignments, checkedInAssignments] = activeIds.length
+    ? await Promise.all([
+        Housekeeping.distinct("assignedTo", {
+          assignedTo: { $in: activeIds },
+          status: { $in: ["pending", "in-progress"] },
+        }),
+        Reservation.distinct("assignedTo", {
+          assignedTo: { $in: activeIds },
+          bookingStatus: "checked-in",
+        }),
+      ])
+    : [[], []];
+  const busyIds = new Set(
+    [...taskAssignments, ...checkedInAssignments].map(String),
+  );
+  return staff.map((user) => ({
+    _id: user._id,
+    name: user.name,
+    role: user.role,
+    isActive: user.isActive,
+    availability: !user.isActive
+      ? "off-duty"
+      : busyIds.has(String(user._id))
+        ? "busy"
+        : "available",
+  }));
+}
+app.get("/api/team", auth, teamAccess, async (req, res) =>
+  res.json(await staffAvailability()),
 );
 app.post("/api/users", auth, roles("admin"), async (req, res) =>
   res.status(201).json(
@@ -402,15 +483,15 @@ app.put("/api/users/:id", auth, roles("admin"), async (req, res) => {
   await Session.deleteMany({ user: user._id });
   res.json(safe(user));
 });
-app.get("/api/guests", auth, async (req, res) =>
+app.get("/api/guests", auth, roles("admin", "manager"), async (req, res) =>
   res.json(await Guest.find().sort({ createdAt: -1 }).limit(1000)),
 );
-app.post("/api/bookings", limit, async (req, res) => {
+async function createBooking(req, res, isPublic) {
   const { start, end, nights } = dates(req.body.checkIn, req.body.checkOut);
   if (req.body.checkIn < hotelDate()) fail("Arrival cannot be in the past");
   const adults = Number(req.body.adults);
   if (!Number.isInteger(adults) || adults < 1) fail("Invalid guest count");
-  const paymentToken = randomBytes(32).toString("hex");
+  const paymentToken = isPublic ? randomBytes(32).toString("hex") : undefined;
   let result;
   await transaction(async (session) => {
     const room = await Room.findOneAndUpdate(
@@ -447,14 +528,17 @@ app.post("/api/bookings", limit, async (req, res) => {
         {
           bookingNumber: `HP-${randomBytes(6).toString("hex").toUpperCase()}`,
           guest: guest._id,
-          bookingSource: "online",
+          bookingSource: isPublic ? "online" : "reception",
           rooms: [{ room: room._id, ratePerNight: room.pricePerNight, adults }],
           checkInDate: start,
           checkOutDate: end,
           roomAmount,
           taxAmount,
           totalAmount: money(roomAmount + taxAmount),
-          paymentAccessHash: paymentTokenHash(paymentToken),
+          ...(paymentToken
+            ? { paymentAccessHash: paymentTokenHash(paymentToken) }
+            : {}),
+          ...(!isPublic ? { createdBy: req.user._id } : {}),
           specialRequests: String(req.body.specialRequests || "").slice(
             0,
             1000,
@@ -466,13 +550,19 @@ app.post("/api/bookings", limit, async (req, res) => {
     result = {
       bookingNumber: booking.bookingNumber,
       totalAmount: booking.totalAmount,
-      paymentToken,
       checkInDate: start,
       checkOutDate: end,
+      ...(paymentToken ? { paymentToken } : {}),
     };
   });
   res.status(201).json(result);
-});
+}
+app.post("/api/public/bookings", limit, (req, res, next) =>
+  createBooking(req, res, true).catch(next),
+);
+app.post("/api/bookings", auth, roles("admin", "manager"), limit, (req, res, next) =>
+  createBooking(req, res, false).catch(next),
+);
 app.post(
   "/api/public/bookings/:bookingNumber/razorpay/order",
   limit,
@@ -576,25 +666,82 @@ app.post(
     });
   },
 );
-app.get("/api/bookings", auth, async (req, res) =>
+app.get("/api/bookings", auth, reservationAccess, async (req, res) => {
+  const filter = req.user.role === "staff" ? { assignedTo: req.user._id } : {};
+  const bookings = await Reservation.find(filter)
+    .populate("guest rooms.room assignedTo", "-password")
+    .sort({ createdAt: -1 })
+    .limit(1000);
+  if (req.user.role !== "staff") return res.json(bookings);
   res.json(
-    await Reservation.find()
-      .populate("guest rooms.room")
-      .sort({ createdAt: -1 })
-      .limit(1000),
-  ),
-);
-app.get("/api/bookings/:id/payments", auth, async (req, res) =>
+    bookings.map((booking) => ({
+      _id: booking._id,
+      bookingNumber: booking.bookingNumber,
+      guest: {
+        firstName: booking.guest.firstName,
+        lastName: booking.guest.lastName,
+        phone: booking.guest.phone,
+      },
+      rooms: booking.rooms.map((item) => ({
+        room: { roomNumber: item.room.roomNumber },
+        adults: item.adults,
+      })),
+      checkInDate: booking.checkInDate,
+      checkOutDate: booking.checkOutDate,
+      bookingStatus: booking.bookingStatus,
+    })),
+  );
+});
+app.get("/api/bookings/:id/payments", auth, management, async (req, res) =>
   res.json(
     await Payment.find({ reservation: req.params.id }).sort({ paidAt: -1 }),
   ),
 );
-app.post("/api/bookings/:id/:action", auth, async (req, res) => {
+app.put("/api/bookings/:id/assign", auth, management, async (req, res) => {
+  const booking = await Reservation.findById(req.params.id);
+  if (!booking) fail("Booking not found", 404);
+  if (req.body.assignedTo) {
+    const assignee = await User.findOne({
+      _id: req.body.assignedTo,
+      role: "staff",
+      isActive: true,
+    });
+    if (!assignee) fail("Choose an active staff account");
+    booking.assignedTo = assignee._id;
+  } else {
+    booking.assignedTo = undefined;
+  }
+  await booking.save();
+  await booking.populate("assignedTo", "name");
+  res.json(booking);
+});
+app.get("/api/bookings/:id/id-proof", auth, management, async (req, res) => {
+  const booking = await Reservation.findById(req.params.id);
+  if (!booking) fail("Booking not found", 404);
+  const guest = await Guest.findById(booking.guest).select(
+    "+idProofNumberEncrypted idProofType",
+  );
+  if (!guest) fail("Guest not found", 404);
+  res.json({
+    idProofType: guest.idProofType || null,
+    idProofNumber: guest.idProofNumberEncrypted
+      ? decryptIdProof(guest.idProofNumberEncrypted)
+      : null,
+  });
+});
+app.post("/api/bookings/:id/:action", auth, reservationAccess, async (req, res) => {
   const action = req.params.action;
+  if (req.user.role === "staff" && !["check-in", "check-out"].includes(action))
+    fail("Permission denied", 403);
   let result;
   await transaction(async (session) => {
     const booking = await Reservation.findById(req.params.id).session(session);
     if (!booking) fail("Booking not found", 404);
+    if (
+      req.user.role === "staff" &&
+      String(booking.assignedTo) !== String(req.user._id)
+    )
+      fail("This reservation is not assigned to you", 403);
     const roomId = booking.rooms[0].room;
     const room = await Room.findOneAndUpdate(
       { _id: roomId },
@@ -612,9 +759,32 @@ app.post("/api/bookings/:id/:action", auth, async (req, res) => {
       if (room.status !== "Available")
         fail("Room must be available and cleaned", 409);
       if (req.body.idVerified !== true) fail("Verify guest ID before check-in");
+      const idProofType = req.body.idProofType || "";
+      const idProofNumber = req.body.idProofNumber || "";
+      if (idProofType || idProofNumber) {
+        if (!["admin", "manager"].includes(req.user.role))
+          fail("Permission denied", 403);
+        if (
+          !["Aadhaar", "Passport", "Driving License", "National ID", "Other"].includes(
+            idProofType,
+          ) ||
+          typeof idProofNumber !== "string" ||
+          !idProofNumber.trim() ||
+          idProofNumber.length > 100
+        )
+          fail("Enter a valid ID document type and number");
+      }
       await Guest.findByIdAndUpdate(
         booking.guest,
-        { idVerified: true },
+        {
+          idVerified: true,
+          ...(idProofType
+            ? {
+                idProofType,
+                idProofNumberEncrypted: encryptIdProof(idProofNumber.trim()),
+              }
+            : {}),
+        },
         { session },
       );
       booking.bookingStatus = "checked-in";
@@ -708,15 +878,17 @@ app.post("/api/bookings/:id/:action", auth, async (req, res) => {
   });
   res.json(result);
 });
-app.get("/api/housekeeping", auth, async (req, res) =>
+app.get("/api/housekeeping", auth, housekeepingAccess, async (req, res) =>
   res.json(
-    await Housekeeping.find()
+    await Housekeeping.find(
+      req.user.role === "staff" ? { assignedTo: req.user._id } : {},
+    )
       .populate("room assignedTo", "-password")
       .sort({ createdAt: -1 })
       .limit(500),
   ),
 );
-app.post("/api/housekeeping", auth, async (req, res) => {
+app.post("/api/housekeeping", auth, management, async (req, res) => {
   let result;
   await transaction(async (session) => {
     const room = await Room.findById(req.body.room).session(session);
@@ -724,11 +896,13 @@ app.post("/api/housekeeping", auth, async (req, res) => {
     if (room.status === "Occupied") fail("Cannot block an occupied room");
     if (
       req.body.assignedTo &&
-      !(await User.exists({ _id: req.body.assignedTo, isActive: true }).session(
-        session,
-      ))
+      !(await User.exists({
+        _id: req.body.assignedTo,
+        role: "staff",
+        isActive: true,
+      }).session(session))
     )
-      fail("Invalid assignee");
+      fail("Choose an active staff account");
     room.status =
       req.body.taskType === "maintenance" ? "Maintenance" : "Cleaning";
     room.bookingVersion++;
@@ -748,11 +922,16 @@ app.post("/api/housekeeping", auth, async (req, res) => {
   });
   res.status(201).json(result);
 });
-app.put("/api/housekeeping/:id", auth, async (req, res) => {
+app.put("/api/housekeeping/:id", auth, housekeepingAccess, async (req, res) => {
   let result;
   await transaction(async (session) => {
     const task = await Housekeeping.findById(req.params.id).session(session);
     if (!task) fail("Task not found", 404);
+    if (
+      req.user.role === "staff" &&
+      String(task.assignedTo) !== String(req.user._id)
+    )
+      fail("This task is not assigned to you", 403);
     if (task.status === "completed") fail("Task already completed");
     if (!["in-progress", "completed"].includes(req.body.status))
       fail("Invalid task status");
@@ -776,43 +955,181 @@ app.put("/api/housekeeping/:id", auth, async (req, res) => {
   res.json(result);
 });
 app.get("/api/dashboard", auth, async (req, res) => {
-  const [rooms, bookings, payments, tasks] = await Promise.all([
-    Room.find({ isActive: true }),
-    Reservation.find(),
-    Payment.find(),
-    Housekeeping.countDocuments({ status: { $ne: "completed" } }),
-  ]);
+  if (req.user.role === "staff") {
+    const [assignedReservations, pendingTasks] = await Promise.all([
+      Reservation.countDocuments({ assignedTo: req.user._id }),
+      Housekeeping.countDocuments({
+        assignedTo: req.user._id,
+        status: { $ne: "completed" },
+      }),
+    ]);
+    return res.json({ assignedReservations, pendingTasks });
+  }
   const today = hotelDate();
+  const todayStart = new Date(`${today}T00:00:00.000Z`);
+  const tomorrow = new Date(todayStart);
+  tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+  const [
+    totalRooms,
+    available,
+    occupied,
+    cleaning,
+    totalReservations,
+    arrivals,
+    departures,
+    pendingTasks,
+    paymentTotals,
+    outstandingTotals,
+    staff,
+  ] = await Promise.all([
+    Room.countDocuments({ isActive: true }),
+    Room.countDocuments({ isActive: true, status: "Available" }),
+    Room.countDocuments({ isActive: true, status: "Occupied" }),
+    Room.countDocuments({ isActive: true, status: "Cleaning" }),
+    Reservation.countDocuments(),
+    Reservation.countDocuments({
+      checkInDate: { $gte: todayStart, $lt: tomorrow },
+      bookingStatus: { $in: ["confirmed", "checked-in", "checked-out"] },
+    }),
+    Reservation.countDocuments({
+      checkOutDate: { $gte: todayStart, $lt: tomorrow },
+      bookingStatus: { $in: ["checked-in", "checked-out"] },
+    }),
+    Housekeeping.countDocuments({ status: { $ne: "completed" } }),
+    Payment.aggregate([
+      {
+        $group: {
+          _id: null,
+          received: {
+            $sum: { $cond: [{ $eq: ["$status", "successful"] }, "$amount", 0] },
+          },
+          refunded: {
+            $sum: { $cond: [{ $eq: ["$status", "refunded"] }, "$amount", 0] },
+          },
+        },
+      },
+    ]),
+    Reservation.aggregate([
+      { $match: { bookingStatus: { $ne: "cancelled" } } },
+      {
+        $group: {
+          _id: null,
+          total: {
+            $sum: { $subtract: ["$totalAmount", "$paidAmount"] },
+          },
+        },
+      },
+    ]),
+    staffAvailability(),
+  ]);
+  const staffSummary = {
+    total: staff.length,
+    available: staff.filter((user) => user.availability === "available").length,
+    busy: staff.filter((user) => user.availability === "busy").length,
+    offDuty: staff.filter((user) => user.availability === "off-duty").length,
+  };
+  const received = paymentTotals[0]?.received || 0;
+  const refunded = paymentTotals[0]?.refunded || 0;
   res.json({
-    totalRooms: rooms.length,
-    available: rooms.filter((r) => r.status === "Available").length,
-    occupied: rooms.filter((r) => r.status === "Occupied").length,
-    arrivals: bookings.filter(
-      (b) =>
-        b.checkInDate.toISOString().slice(0, 10) === today &&
-        b.bookingStatus === "confirmed",
-    ).length,
-    pendingTasks: tasks,
-    revenue: money(
-      Math.max(
-        0,
-        payments.reduce(
-          (sum, p) =>
-            sum +
-            (p.status === "successful"
-              ? p.amount
-              : p.status === "refunded"
-                ? -p.amount
-                : 0),
+    totalReservations,
+    totalRooms,
+    available,
+    occupied,
+    cleaning,
+    arrivals,
+    departures,
+    staff: staffSummary,
+    pendingTasks,
+    revenue: Math.max(0, Math.round((received - refunded) * 100) / 100),
+    outstanding: Math.max(
+      0,
+      Math.round((outstandingTotals[0]?.total || 0) * 100) / 100,
+    ),
+  });
+});
+app.get("/api/reports", auth, reportsAccess, async (req, res) => {
+  const [reservationGroups, roomGroups, housekeepingGroups, paymentTotals] =
+    await Promise.all([
+      Reservation.aggregate([
+        {
+          $group: {
+            _id: "$bookingStatus",
+            count: { $sum: 1 },
+            totalAmount: { $sum: "$totalAmount" },
+            paidAmount: { $sum: "$paidAmount" },
+          },
+        },
+      ]),
+      Room.aggregate([
+        { $match: { isActive: true } },
+        { $group: { _id: "$status", count: { $sum: 1 } } },
+      ]),
+      Housekeeping.aggregate([
+        { $group: { _id: "$status", count: { $sum: 1 } } },
+      ]),
+      Payment.aggregate([
+        {
+          $group: {
+            _id: null,
+            received: {
+              $sum: { $cond: [{ $eq: ["$status", "successful"] }, "$amount", 0] },
+            },
+            refunded: {
+              $sum: { $cond: [{ $eq: ["$status", "refunded"] }, "$amount", 0] },
+            },
+          },
+        },
+      ]),
+    ]);
+  const reservationCounts = Object.fromEntries(
+    reservationGroups.map(({ _id, count }) => [_id, count]),
+  );
+  const roomCounts = Object.fromEntries(
+    roomGroups.map(({ _id, count }) => [_id, count]),
+  );
+  const housekeepingCounts = Object.fromEntries(
+    housekeepingGroups.map(({ _id, count }) => [_id, count]),
+  );
+  const paymentSummary = paymentTotals[0] || { received: 0, refunded: 0 };
+  const round = (amount) => Math.round(amount * 100) / 100;
+  res.json({
+    generatedAt: new Date().toISOString(),
+    reservations: {
+      total: reservationGroups.reduce((total, group) => total + group.count, 0),
+      pending: reservationCounts.pending || 0,
+      confirmed: reservationCounts.confirmed || 0,
+      checkedIn: reservationCounts["checked-in"] || 0,
+      checkedOut: reservationCounts["checked-out"] || 0,
+      cancelled: reservationCounts.cancelled || 0,
+      outstanding: round(
+        reservationGroups.reduce(
+          (total, group) =>
+            total +
+            (group._id === "cancelled"
+              ? 0
+              : group.totalAmount - group.paidAmount),
           0,
         ),
       ),
-    ),
-    outstanding: money(
-      bookings
-        .filter((b) => b.bookingStatus !== "cancelled")
-        .reduce((sum, b) => sum + b.totalAmount - b.paidAmount, 0),
-    ),
+    },
+    rooms: {
+      total: Object.values(roomCounts).reduce((total, count) => total + count, 0),
+      available: roomCounts.Available || 0,
+      occupied: roomCounts.Occupied || 0,
+      cleaning: roomCounts.Cleaning || 0,
+      maintenance: roomCounts.Maintenance || 0,
+    },
+    housekeeping: {
+      total: housekeepingGroups.reduce((total, group) => total + group.count, 0),
+      pending: housekeepingCounts.pending || 0,
+      inProgress: housekeepingCounts["in-progress"] || 0,
+      completed: housekeepingCounts.completed || 0,
+    },
+    payments: {
+      received: round(paymentSummary.received),
+      refunded: round(paymentSummary.refunded),
+      net: round(Math.max(0, paymentSummary.received - paymentSummary.refunded)),
+    },
   });
 });
 app.use("/api", (req, res) =>
@@ -820,17 +1137,23 @@ app.use("/api", (req, res) =>
 );
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
+  const transactionsUnsupported =
+    /Transaction numbers are only allowed on a replica set member or mongos|deployment does not support retryable writes/i.test(
+      error.message,
+    );
   const status =
-    error.status ||
+    (transactionsUnsupported ? 503 : error.status) ||
     (error.code === 11000
       ? 409
       : ["ValidationError", "CastError"].includes(error.name)
         ? 400
         : 500);
-  if (status === 500) console.error(error.message);
+  if (status >= 500) console.error(error.message);
   res.status(status).json({
     message:
-      error.code === 11000
+      transactionsUnsupported
+        ? "MongoDB transactions are required. Configure a replica set or mongos; retryWrites=false alone does not enable transactions."
+        : error.code === 11000
         ? "Record already exists"
         : status === 500
           ? "Server could not complete the request. Check database configuration."
